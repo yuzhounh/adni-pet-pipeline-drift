@@ -7,11 +7,10 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import argparse
-import glob
 import hashlib
 import json
 import time
-from typing import Dict, List, Tuple
+from typing import Optional
 import numpy as np
 import pandas as pd
 from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
@@ -25,7 +24,19 @@ from pet_drift_engine import (
 )
 
 
-ADNI_PHASES = ("ADNI1", "ADNIGO", "ADNI2", "ADNI3", "ADNI4")
+from adni_baseline import (
+    DAYS_PER_MONTH,
+    FINAL_CUT,
+    add_clinical_scales,
+    add_followup_outcomes,
+    age_at_index,
+    before_index,
+    load_clinical_anchor,
+    read_cdr,
+    read_clinical_scores,
+)
+
+
 TAU_8_ROI_PAIRS = [
     ("entorhinal", "CTX_LH_ENTORHINAL_SUVR", "CTX_RH_ENTORHINAL_SUVR"),
     ("parahippocampal", "CTX_LH_PARAHIPPOCAMPAL_SUVR", "CTX_RH_PARAHIPPOCAMPAL_SUVR"),
@@ -63,120 +74,121 @@ def _norm_key(df: pd.DataFrame, dcol: str) -> pd.DataFrame:
     return d
 
 
-def build_clinical_anchor(adni_raw_dir: str, adni_extract_dir: str) -> pd.DataFrame:
-    v26 = os.path.join(adni_extract_dir, "v2026_10", "csv")
-    adsl = pd.read_csv(os.path.join(v26, "ADSL.csv"), low_memory=False)
-    adsl["RID"] = pd.to_numeric(adsl["SUBJID"], errors="coerce")
-    enrl = adsl[(adsl["ENRLFL"] == "Y") & (adsl["ORIGPROT"].isin(ADNI_PHASES))].dropna(subset=["RID"]).drop_duplicates("RID").copy()
-    enrl["RID"] = enrl["RID"].astype(int)
+def with_tracer_key(pet: pd.DataFrame, tracer_field: str, *, image_field: str | None = None) -> pd.DataFrame:
+    tracer = pet[tracer_field].astype("string").str.strip().str.upper()
+    key = pet["_k"] + "|" + tracer
+    if image_field:
+        image = _image_id(pet[image_field])
+        key = key + "|" + image
+    return pet.assign(_k=key.mask(tracer.eq(""))).dropna(subset="_k")
 
-    dx_cands = sorted(glob.glob(os.path.join(adni_raw_dir, "DXSUM*.csv")))
-    if not dx_cands:
-        raise FileNotFoundError(f"No DXSUM*.csv in {adni_raw_dir}")
-    dx = pd.read_csv(dx_cands[-1], low_memory=False)
-    dx["RID"] = pd.to_numeric(dx["RID"], errors="coerce")
-    dx["visit_dt"] = pd.to_datetime(dx["EXAMDATE"], errors="coerce")
-    dx["dx"] = pd.to_numeric(dx["DIAGNOSIS"], errors="coerce")
-    dx = dx[dx["RID"].isin(enrl["RID"]) & dx["visit_dt"].notna() & dx["dx"].isin([1, 2, 3])].copy()
-    dx["RID"] = dx["RID"].astype(int)
-    dx = dx.sort_values(["RID", "visit_dt"])
 
-    bl_dx = dx.groupby("RID", as_index=False).first().rename(columns={"visit_dt": "bl_dt", "dx": "bl_dx"})
-    base = enrl[["RID", "ORIGPROT", "AGE", "SEX", "EDUC"]].merge(bl_dx[["RID", "bl_dt", "bl_dx"]], on="RID", how="inner")
+def uc_berkeley_failed_qc(pet: pd.DataFrame) -> pd.Series:
+    return pd.to_numeric(pet["qc_flag"], errors="coerce").isin([0, -2])
 
-    demog = pd.read_csv(os.path.join(v26, "PTDEMOG.csv"), usecols=["RID", "VISDATE", "PTEDUCAT"], low_memory=False).sort_values(["RID", "VISDATE"]).groupby("RID", as_index=False).first()
-    base = base.merge(demog[["RID", "PTEDUCAT"]], on="RID", how="left")
-    base["age"] = pd.to_numeric(base["AGE"], errors="coerce")
-    base["sex_male"] = np.where(base["SEX"] == "Male", 1.0, np.where(base["SEX"] == "Female", 0.0, np.nan))
-    base["educ"] = pd.to_numeric(base["EDUC"], errors="coerce").fillna(pd.to_numeric(base["PTEDUCAT"], errors="coerce"))
 
-    adqs = pd.read_csv(os.path.join(v26, "ADQS.csv"), usecols=["SUBJID", "PARAMCD", "AVAL", "ADT", "ABLFL"], low_memory=False)
-    adqs["RID"] = pd.to_numeric(adqs["SUBJID"], errors="coerce")
-    adqs = adqs[adqs["RID"].isin(base["RID"]) & adqs["PARAMCD"].isin(["MMSCORE", "CDRSB"])].copy()
-    adqs["RID"] = adqs["RID"].astype(int)
-    adqs["visit_dt"] = pd.to_datetime(adqs["ADT"], errors="coerce")
-    adqs["AVAL"] = pd.to_numeric(adqs["AVAL"], errors="coerce")
-    adqs = adqs.dropna(subset=["AVAL", "visit_dt"])
+def retain_phc_qc(pet: pd.DataFrame) -> pd.DataFrame:
+    failed = pd.to_numeric(pet["PHC_QC_IMAGE"], errors="coerce").eq(0)
+    return pet.loc[~failed].copy()
 
-    base = base.set_index("RID")
-    for pcd, cn in [("MMSCORE", "mmse"), ("CDRSB", "cdrsb")]:
-        s = adqs[adqs["PARAMCD"] == pcd].merge(base[["bl_dt"]].reset_index(), on="RID")
-        s["diff"] = (s["visit_dt"] - s["bl_dt"]).dt.days.abs()
-        s["is_abl"] = (s["ABLFL"] == "Y").astype(int)
-        s = s[(s["is_abl"] == 1) | (s["diff"] <= 180)].sort_values(["RID", "is_abl", "diff"], ascending=[True, False, True])
-        base[cn] = s.groupby("RID")["AVAL"].first()
 
-    # Longitudinal outcomes from PET scan date (stored in dx & cdr for scan-anchored follow-up too!)
-    base = base.reset_index().sort_values("RID").reset_index(drop=True)
-    base["stratum"] = base["ORIGPROT"].astype(str) + "_" + base["bl_dx"].astype(int).astype(str)
-    base["is_eval"] = _det_holdout(base["RID"].map(lambda r: f"ADNI_{int(r):05d}"), base["stratum"], "LC08-pet-pipeline-eval-20261123", frac=0.30)
+def filter_tau_qc(tau: pd.DataFrame, pvc: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    failed = uc_berkeley_failed_qc(tau)
+    failed_images = _image_id(tau.loc[failed, "LONIUID"]).dropna()
+    return tau.loc[~failed].copy(), pvc.loc[~_image_id(pvc["LONIUID"]).isin(failed_images)].copy()
 
-    # Return anchor + raw dx/cdr longitudinal tables so outcomes can be anchored strictly to PET scan date!
-    cdr = pd.read_csv(os.path.join(v26, "CDR.csv"), usecols=["RID", "VISDATE", "CDRSB"], low_memory=False)
-    cdr["RID"] = pd.to_numeric(cdr["RID"], errors="coerce")
-    cdr["visit_dt"] = pd.to_datetime(cdr["VISDATE"], errors="coerce")
-    cdr["cdrsb_val"] = pd.to_numeric(cdr["CDRSB"], errors="coerce")
-    cdr = cdr.dropna(subset=["RID", "visit_dt", "cdrsb_val"]).copy()
-    cdr["RID"] = cdr["RID"].astype(int)
-    return base, dx[["RID", "visit_dt", "dx"]], cdr[["RID", "visit_dt", "cdrsb_val"]]
+
+def _image_id(images: pd.Series) -> pd.Series:
+    ids = images.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+    return ids.mask(ids.eq(""))
+
+
+def build_clinical_anchor(
+    adni_raw_dir: str, adni_extract_dir: str
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    directory = os.path.join(adni_extract_dir, "v2026_10", "csv")
+    base, diagnosis = load_clinical_anchor(adni_raw_dir, directory)
+    base = base.sort_values("RID").reset_index(drop=True)
+    base["stratum"] = base["ORIGPROT"].astype(str) + "_" + base["bl_dx"].fillna(-1).astype(int).astype(str)
+    base["is_eval"] = _det_holdout(
+        base["RID"].map(lambda rid: f"ADNI_{int(rid):05d}"),
+        base["stratum"],
+        "LC08-pet-pipeline-eval-20261123",
+        frac=0.30,
+    )
+    return base, diagnosis, read_cdr(directory), read_clinical_scores(directory)
+
+
+def first_post_index_scan(pet: pd.DataFrame, anchor: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    scans = pet.merge(anchor[["RID", "bl_dt"]], on="RID", how="inner", validate="many_to_one")
+    eligible = scans.loc[scans["scan_dt"].ge(scans["bl_dt"]) & scans["scan_dt"].le(cutoff)]
+    return eligible.sort_values(["RID", "scan_dt"], kind="stable").drop_duplicates("RID").drop(columns="bl_dt")
 
 
 def attach_scan_anchored_outcomes(
-    pet_first_df: pd.DataFrame, dx_long: pd.DataFrame, cdr_long: pd.DataFrame, final_cut: pd.Timestamp
+    scans: pd.DataFrame, dx_long: pd.DataFrame, cdr_long: pd.DataFrame, final_cut: pd.Timestamp
 ) -> pd.DataFrame:
-    """Attach scan-anchored clinical diagnosis at scan, 36m dementia conversion (strict window closure), survival, and 24m delta CDR-SB."""
-    df = pet_first_df.copy()
-    # Nearest diagnosis within +/- 180d of PET scan date
-    md = dx_long.merge(df[["RID", "scan_dt"]], on="RID", how="inner")
-    md["diff"] = (md["visit_dt"] - md["scan_dt"]).dt.days.abs()
-    dx_at = md[md["diff"] <= 180].sort_values(["RID", "diff"]).drop_duplicates("RID").set_index("RID")["dx"]
+    """Use pre-scan clinical status and strictly post-scan outcomes."""
+    index = scans[["RID", "scan_dt"]].rename(columns={"scan_dt": "bl_dt"})
+    eligible_dx = before_index(dx_long, index, "visit_dt")
+    latest = eligible_dx["visit_dt"].eq(eligible_dx.groupby("RID")["visit_dt"].transform("max"))
+    dx_at_scan = eligible_dx.loc[latest, ["RID", "dx"]].drop_duplicates()
+    dx_at_scan = dx_at_scan.loc[~dx_at_scan["RID"].duplicated(keep=False)].set_index("RID")["dx"]
 
-    # Post-scan dementia conversion & follow-up
-    md["fu_m"] = (md["visit_dt"] - md["scan_dt"]).dt.days / 30.4375
-    pos = md[md["fu_m"] > 0]
-    ev_dem = pos[pos["dx"] == 3].groupby("RID")["fu_m"].min()
-    max_fu = pos.groupby("RID")["fu_m"].max()
+    eligible_cdr = before_index(cdr_long, index, "visit_dt")
+    cdr_at_scan = eligible_cdr.sort_values(
+        ["RID", "visit_dt"], ascending=[True, False], kind="stable"
+    ).drop_duplicates("RID").set_index("RID")["cdrsb_val"]
 
-    # CDR-SB at scan and 24m (18-30m) post-scan
-    mc = cdr_long.merge(df[["RID", "scan_dt"]], on="RID", how="inner")
-    mc["fu_m"] = (mc["visit_dt"] - mc["scan_dt"]).dt.days / 30.4375
-    c0 = mc[mc["fu_m"].abs() <= 6.0].assign(d=lambda x: x["fu_m"].abs()).sort_values(["RID", "d"]).drop_duplicates("RID").set_index("RID")["cdrsb_val"]
-    c24 = mc[(mc["fu_m"] >= 18.0) & (mc["fu_m"] <= 30.0)].assign(d=lambda x: (x["fu_m"] - 24.0).abs()).sort_values(["RID", "d"]).drop_duplicates("RID").set_index("RID")["cdrsb_val"]
+    result = scans.set_index("RID")
+    result["dx_at_scan"] = dx_at_scan
+    result["cdrsb_at_scan"] = cdr_at_scan
+    add_followup_outcomes(
+        result, dx_long, cdr_long, date_col="scan_dt", dx_col="dx_at_scan", cutoff=final_cut,
+    )
+    result["dcdrsb_24m"] = result["cdrsb_24m"] - result["cdrsb_at_scan"]
 
-    df = df.set_index("RID")
-    df["dx_at_scan"] = dx_at
-    df["ev_dem_m"] = ev_dem
-    df["max_fu_m"] = max_fu
-    df["cdrsb_at_scan"] = c0
-    df["cdrsb_24m_post"] = c24
-    closed_30 = (df["scan_dt"] + pd.to_timedelta(30.0 * 30.4375, unit="D")) <= final_cut
-    df.loc[~closed_30, "cdrsb_24m_post"] = np.nan
-    df["dcdrsb_24m"] = df["cdrsb_24m_post"] - df["cdrsb_at_scan"]
-
-    # MCI at scan -> 36m dementia conversion (strict window closure) & survival
-    mci_s = df["dx_at_scan"] == 2
-    df["surv_event"] = np.where(mci_s & df["max_fu_m"].notna(), df["ev_dem_m"].notna().astype(float), np.nan)
-    df["surv_time_m"] = np.where(df["surv_event"] == 1.0, df["ev_dem_m"], np.where(df["surv_event"] == 0.0, df["max_fu_m"], np.nan))
-    c36 = mci_s & ((df["scan_dt"] + pd.to_timedelta(39.0 * 30.4375, unit="D")) <= final_cut)
-    df["mci_conv_36m"] = np.where(c36 & (df["ev_dem_m"] <= 39.0), 1.0, np.where(c36 & (df["max_fu_m"] >= 33.0), 0.0, np.nan))
-    # Also all non-demented (CN+MCI) -> 36m dementia/impairment conversion for discordant group clinical outcome check
-    nd_c36 = df["dx_at_scan"].isin([1, 2]) & ((df["scan_dt"] + pd.to_timedelta(39.0 * 30.4375, unit="D")) <= final_cut)
-    df["nd_dem_36m"] = np.where(nd_c36 & (df["ev_dem_m"] <= 39.0), 1.0, np.where(nd_c36 & (df["max_fu_m"] >= 33.0), 0.0, np.nan))
-    return df.reset_index()
+    closed_36m = (result["scan_dt"] + pd.to_timedelta(39 * DAYS_PER_MONTH, unit="D")).le(final_cut)
+    non_demented = result["dx_at_scan"].isin([1, 2]) & closed_36m
+    result["nd_dem_36m"] = np.where(
+        non_demented & result["ev_dem_m"].le(39), 1.0,
+        np.where(non_demented & result["max_fu_m"].ge(33), 0.0, np.nan),
+    )
+    return result.reset_index()
 
 
-def load_tau_8roi(csv_path: str, dcol: str, ref_norm_col: Optional[str] = None) -> pd.DataFrame:
-    need = ["RID", dcol, "META_TEMPORAL_SUVR"] + [c for _, l, r in TAU_8_ROI_PAIRS for c in (l, r)]
+def attach_scan_predictors(scans: pd.DataFrame, anchor: pd.DataFrame, scores: pd.DataFrame) -> pd.DataFrame:
+    fields = ["RID", "is_eval", "AGE", "screen_dt", "sex_male", "educ"]
+    result = scans.merge(anchor[fields], on="RID", how="inner", validate="one_to_one")
+    result["age"] = age_at_index(result, "scan_dt")
+    index = result[["RID", "scan_dt"]].rename(columns={"scan_dt": "bl_dt"})
+    eligible = before_index(scores, index, "visit_dt").sort_values(
+        ["RID", "visit_dt"], ascending=[True, False], kind="stable"
+    )
+    result = result.set_index("RID")
+    add_clinical_scales(result, eligible)
+    return result.reset_index()
+
+
+def load_tau_8roi(
+    csv_path: str, dcol: str, ref_norm_col: Optional[str] = None, *,
+    tracer: str | None = None, metadata: tuple[str, ...] = (),
+) -> pd.DataFrame:
+    need = ["RID", dcol, "META_TEMPORAL_SUVR", *metadata] + [c for _, l, r in TAU_8_ROI_PAIRS for c in (l, r)]
     if ref_norm_col:
         need.append(ref_norm_col)
+    if tracer:
+        need.append("TRACER")
     df = pd.read_csv(csv_path, usecols=need, low_memory=False)
+    if tracer:
+        df = df.loc[df["TRACER"].astype("string").str.strip().str.upper().eq(tracer)].copy()
     df = _norm_key(df, dcol)
     ref_v = pd.to_numeric(df[ref_norm_col], errors="coerce") if ref_norm_col else pd.Series(1.0, index=df.index)
     ref_v = ref_v.where(ref_v > 0.1, np.nan)
     df["meta_suvr"] = pd.to_numeric(df["META_TEMPORAL_SUVR"], errors="coerce") / ref_v
     for name, lc, rc in TAU_8_ROI_PAIRS:
         df[name] = 0.5 * (pd.to_numeric(df[lc], errors="coerce") + pd.to_numeric(df[rc], errors="coerce")) / ref_v
-    return df[["RID", "scan_dt", "_k", "meta_suvr"] + TAU_8_COLS]
+    return df[["RID", "scan_dt", "_k", "meta_suvr", *TAU_8_COLS, *metadata]]
 
 
 def main() -> None:
@@ -191,27 +203,42 @@ def main() -> None:
     mode = "pilot" if args.pilot else "full"
     v25 = os.path.join(args.adni_extract_dir, "v2025_07", "csv")
     v26 = os.path.join(args.adni_extract_dir, "v2026_10", "csv")
-    final_cut = pd.Timestamp("2026-11-20")
+    final_cut = FINAL_CUT
     print(f"=== Molecular PET 6mm / PVC / Visual-Read Drift Pipeline ({mode}) ===", flush=True)
 
-    anchor, dx_long, cdr_long = build_clinical_anchor(args.adni_raw_dir, args.adni_extract_dir)
-    enrl_rids = set(anchor["RID"])
+    anchor, dx_long, cdr_long, scores = build_clinical_anchor(args.adni_raw_dir, args.adni_extract_dir)
 
     # Load all PET tables
     fbp_old = _norm_key(pd.read_csv(os.path.join(v25, "ucberkeleyav45.csv"), usecols=["RID", "EXAMDATE", "SUMMARYSUVR_WHOLECEREBNORM", "SUMMARYSUVR_WHOLECEREBNORM_1.11CUTOFF"], low_memory=False), "EXAMDATE")
     fbb_old = _norm_key(pd.read_csv(os.path.join(v25, "ucberkeleyfbb.csv"), usecols=["RID", "EXAMDATE", "SUMMARYSUVR_WHOLECEREBNORM", "SUMMARYSUVR_WHOLECEREBNORM_1.08CUTOFF"], low_memory=False), "EXAMDATE")
-    amy_6mm = _norm_key(pd.read_csv(os.path.join(v26, "UCBERKELEY_AMY_6MM.csv"), usecols=["RID", "SCANDATE", "TRACER", "SUMMARY_SUVR", "CENTILOIDS", "AMYLOID_STATUS"], low_memory=False), "SCANDATE")
-    phc_amy = _norm_key(pd.read_csv(os.path.join(v26, "ADSP_PHC_PET_Amyloid_Simple.csv"), usecols=["RID", "PHC_SCANDATE", "PHC_TRACER", "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS"], low_memory=False), "PHC_SCANDATE")
+    amy_columns = ["RID", "SCANDATE", "LONIUID", "TRACER", "SUMMARY_SUVR", "CENTILOIDS", "AMYLOID_STATUS", "qc_flag"]
+    amy_6mm = _norm_key(pd.read_csv(os.path.join(v26, "UCBERKELEY_AMY_6MM.csv"), usecols=amy_columns, low_memory=False), "SCANDATE")
+    amy_6mm = amy_6mm.loc[~uc_berkeley_failed_qc(amy_6mm)].copy()
+    phc_columns = ["RID", "PHC_SCANDATE", "PHC_LONIUID", "PHC_TRACER", "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS", "PHC_QC_IMAGE"]
+    phc_amy = _norm_key(pd.read_csv(os.path.join(v26, "ADSP_PHC_PET_Amyloid_Simple.csv"), usecols=phc_columns, low_memory=False), "PHC_SCANDATE")
+    phc_amy = retain_phc_qc(phc_amy)
+    amy_cross = with_tracer_key(amy_6mm, "TRACER", image_field="LONIUID")
+    phc_cross = with_tracer_key(phc_amy, "PHC_TRACER", image_field="PHC_LONIUID")
 
     tau_old = load_tau_8roi(os.path.join(v25, "ucberkeleyav1451.csv"), "EXAMDATE", None)
     tau_pvc_old = _norm_key(pd.read_csv(os.path.join(v25, "ucberkeleyav1451_pvc.csv"), usecols=["RID", "EXAMDATE", "INFERIOR_CEREBGM_SUVR", "META_TEMPORAL_SUVR"], low_memory=False), "EXAMDATE")
     tau_pvc_old["meta_suvr"] = pd.to_numeric(tau_pvc_old["META_TEMPORAL_SUVR"], errors="coerce") / pd.to_numeric(tau_pvc_old["INFERIOR_CEREBGM_SUVR"], errors="coerce")
-    tau_6mm = load_tau_8roi(os.path.join(v26, "UCBERKELEY_TAU_6MM.csv"), "SCANDATE", None)
-    tau_pvc_6mm = load_tau_8roi(os.path.join(v26, "UCBERKELEY_TAUPVC_6MM.csv"), "SCANDATE", None)
+    tau_6mm = load_tau_8roi(
+        os.path.join(v26, "UCBERKELEY_TAU_6MM.csv"), "SCANDATE",
+        tracer="FTP", metadata=("LONIUID", "qc_flag"),
+    )
+    tau_pvc_6mm = load_tau_8roi(
+        os.path.join(v26, "UCBERKELEY_TAUPVC_6MM.csv"), "SCANDATE",
+        tracer="FTP", metadata=("LONIUID",),
+    )
+    tau_6mm, tau_pvc_6mm = filter_tau_qc(tau_6mm, tau_pvc_6mm)
 
-    amy_read = _norm_key(pd.read_csv(os.path.join(v26, "AMYREAD.csv"), usecols=["RID", "SCANDATE", "OUTCOME"], low_memory=False), "SCANDATE")
+    amy_read = _norm_key(pd.read_csv(os.path.join(v26, "AMYREAD.csv"), usecols=["RID", "SCANDATE", "TRACERTYPE", "OUTCOME"], low_memory=False), "SCANDATE")
+    amy_read["tracer"] = amy_read["TRACERTYPE"].str.extract(r"^(18F-AV-45|18F-Florbetaben|18F-NAV4694)")[0].map({
+        "18F-AV-45": "FBP", "18F-Florbetaben": "FBB", "18F-NAV4694": "NAV",
+    })
     amy_read["vis_pos"] = np.where(amy_read["OUTCOME"].astype(str).str.startswith("Elevated"), 1, np.where(amy_read["OUTCOME"].astype(str).str.startswith("Non Elevated"), 0, np.nan))
-    tau_read = _norm_key(pd.read_csv(os.path.join(v26, "GOTHENBURG_VISUAL_READS_AV1451.csv"), usecols=["RID", "SCANDATE", "VISUAL_READ_BINARY"], low_memory=False), "SCANDATE")
+    tau_read = _norm_key(pd.read_csv(os.path.join(v26, "GOTHENBURG_VISUAL_READS_AV1451.csv"), usecols=["RID", "SCANDATE", "IMAGEUID", "VISUAL_READ_BINARY"], low_memory=False), "SCANDATE")
     tau_read["vis_pos"] = np.where(tau_read["VISUAL_READ_BINARY"] == "Positive", 1, np.where(tau_read["VISUAL_READ_BINARY"] == "Negative", 0, np.nan))
 
     # FDG negative control
@@ -227,7 +254,7 @@ def main() -> None:
     for cname, df_a, col_val_a, col_bin_a, df_b, col_val_b, col_bin_b, tracer_flt in [
         ("Amyloid_FBP_Native_to_6mm", fbp_old, "SUMMARYSUVR_WHOLECEREBNORM", "SUMMARYSUVR_WHOLECEREBNORM_1.11CUTOFF", amy_6mm[amy_6mm["TRACER"] == "FBP"], "SUMMARY_SUVR", "AMYLOID_STATUS", "FBP"),
         ("Amyloid_FBB_Native_to_6mm", fbb_old, "SUMMARYSUVR_WHOLECEREBNORM", "SUMMARYSUVR_WHOLECEREBNORM_1.08CUTOFF", amy_6mm[amy_6mm["TRACER"] == "FBB"], "SUMMARY_SUVR", "AMYLOID_STATUS", "FBB"),
-        ("Amyloid_6mm_vs_ADSP_PHC", amy_6mm, "CENTILOIDS", "AMYLOID_STATUS", phc_amy, "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS", "ALL"),
+        ("Amyloid_6mm_vs_ADSP_PHC", amy_cross, "CENTILOIDS", "AMYLOID_STATUS", phc_cross, "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS", "ALL"),
     ]:
         ka = df_a.drop_duplicates("_k").set_index("_k")
         kb = df_b.drop_duplicates("_k").set_index("_k")
@@ -237,7 +264,8 @@ def main() -> None:
         ba = pd.to_numeric(ka.loc[sh, col_bin_a], errors="coerce").to_numpy(float)
         bb = pd.to_numeric(kb.loc[sh, col_bin_b], errors="coerce").to_numpy(float)
         ok = np.isfinite(va) & np.isfinite(vb) & np.isin(ba, [0, 1]) & np.isin(bb, [0, 1])
-        cl_ref = pd.to_numeric(amy_6mm.drop_duplicates("_k").set_index("_k").reindex(sh)["CENTILOIDS"], errors="coerce").to_numpy(float)
+        cl_table = ka if col_val_a == "CENTILOIDS" else kb
+        cl_ref = pd.to_numeric(cl_table.loc[sh, "CENTILOIDS"], errors="coerce").to_numpy(float)
         gz = ok & np.isfinite(cl_ref) & (cl_ref >= 15.0) & (cl_ref <= 35.0)
         fl_all = int(np.sum(ba[ok] != bb[ok]))
         fl_pn = int(np.sum((ba[ok] == 1) & (bb[ok] == 0)))
@@ -248,6 +276,7 @@ def main() -> None:
             "unique_rids": int(ka.loc[sh[ok], "RID"].nunique()),
             "mean_a": round(float(np.mean(va[ok])), 4), "mean_b": round(float(np.mean(vb[ok])), 4),
             "mean_diff": round(float(np.mean(vb[ok] - va[ok])), 4),
+            "p95_abs_diff": round(float(np.percentile(np.abs(vb[ok] - va[ok]), 95)), 3) if ok.any() else float("nan"),
             "pearson_r": round(float(np.corrcoef(va[ok], vb[ok])[0, 1]), 5),
             "icc_a1": round(icc_a1(va[ok], vb[ok]), 5),
             "flip_n": fl_all, "flip_pct": round(fl_all / max(int(np.sum(ok)), 1) * 100.0, 2),
@@ -256,8 +285,8 @@ def main() -> None:
         })
 
     # Centiloid threshold sensitivity (6mm vs ADSP-PHC across CL >= 18, 20, 24, 30, 37)
-    k_a6 = amy_6mm.drop_duplicates("_k").set_index("_k")
-    k_pa = phc_amy.drop_duplicates("_k").set_index("_k")
+    k_a6 = amy_cross.drop_duplicates("_k").set_index("_k")
+    k_pa = phc_cross.drop_duplicates("_k").set_index("_k")
     sh_cl = k_a6.index.intersection(k_pa.index)
     cl_a = pd.to_numeric(k_a6.loc[sh_cl, "CENTILOIDS"], errors="coerce").to_numpy(float)
     cl_b = pd.to_numeric(k_pa.loc[sh_cl, "PHC_CENTILOIDS"], errors="coerce").to_numpy(float)
@@ -272,7 +301,7 @@ def main() -> None:
             "mean_diff": round(float(np.mean(cl_b[ok_cl] - cl_a[ok_cl])), 2),
             "pearson_r": round(float(np.corrcoef(cl_a[ok_cl], cl_b[ok_cl])[0, 1]), 5),
             "icc_a1": round(icc_a1(cl_a[ok_cl], cl_b[ok_cl]), 5),
-            "flip_n": fl, "flip_pct": round(fl / int(np.sum(ok_cl)) * 100.0, 2),
+            "flip_n": fl, "flip_pct": round(fl / int(np.sum(ok_cl)) * 100.0, 2) if ok_cl.any() else float("nan"),
             "pos_to_neg": int(np.sum((pa_b == 1) & (pb_b == 0))), "neg_to_pos": int(np.sum((pa_b == 0) & (pb_b == 1))),
             "gray_zone_n": 0, "gray_zone_flip_pct": float("nan"),
         })
@@ -320,13 +349,16 @@ def main() -> None:
 
     # 1D. Joint AT 4-class staging matrix (Native vs 6mm on subjects with paired Amyloid + Tau within 365 days)
     amy_old_all = pd.concat([
-        fbp_old[["RID", "scan_dt", "_k"]].assign(a_old=pd.to_numeric(fbp_old["SUMMARYSUVR_WHOLECEREBNORM_1.11CUTOFF"], errors="coerce")),
-        fbb_old[["RID", "scan_dt", "_k"]].assign(a_old=pd.to_numeric(fbb_old["SUMMARYSUVR_WHOLECEREBNORM_1.08CUTOFF"], errors="coerce")),
-    ], ignore_index=True).drop_duplicates("_k")
-    a_pair = amy_old_all.merge(amy_6mm[["_k", "AMYLOID_STATUS", "CENTILOIDS"]].drop_duplicates("_k"), on="_k", how="inner").dropna(subset=["a_old", "AMYLOID_STATUS"])
+        fbp_old[["RID", "scan_dt", "_k"]].assign(TRACER="FBP", a_old=pd.to_numeric(fbp_old["SUMMARYSUVR_WHOLECEREBNORM_1.11CUTOFF"], errors="coerce")),
+        fbb_old[["RID", "scan_dt", "_k"]].assign(TRACER="FBB", a_old=pd.to_numeric(fbb_old["SUMMARYSUVR_WHOLECEREBNORM_1.08CUTOFF"], errors="coerce")),
+    ], ignore_index=True)
+    old_tracer_keys = with_tracer_key(amy_old_all, "TRACER").drop_duplicates("_k")
+    new_tracer_keys = with_tracer_key(amy_6mm, "TRACER").drop_duplicates("_k")
+    a_pair = old_tracer_keys.merge(new_tracer_keys[["_k", "AMYLOID_STATUS"]], on="_k", how="inner")
+    a_pair = a_pair.loc[a_pair["a_old"].isin([0, 1]) & a_pair["AMYLOID_STATUS"].isin([0, 1])]
     t_pair = tau_old[["RID", "scan_dt", "_k", "meta_suvr"]].drop_duplicates("_k").merge(
         tau_6mm[["_k", "meta_suvr"]].drop_duplicates("_k"), on="_k", suffixes=("_old", "_6mm")
-    )
+    ).dropna(subset=["meta_suvr_old", "meta_suvr_6mm"])
     at_m = a_pair.merge(t_pair, on="RID", suffixes=("_a", "_t"))
     at_m["day_gap"] = (at_m["scan_dt_t"] - at_m["scan_dt_a"]).dt.days.abs()
     at_m = at_m[at_m["day_gap"] <= 365].sort_values(["RID", "day_gap"]).drop_duplicates("RID")
@@ -345,13 +377,17 @@ def main() -> None:
 
     # --- AXIS 2: CLINICAL VISUAL-READ GOLD STANDARD ROC & THRESHOLD CALIBRATION ---
     vis_rows = []
-    tr_idx = tau_read.dropna(subset=["vis_pos"]).drop_duplicates("_k").set_index("_k")
     for plbl, tdf in [
         ("Tau_Native_AV1451", tau_old),
         ("Tau_6mm_NonPVC", tau_6mm),
         ("Tau_Native_PVC_Norm", tau_pvc_old),
         ("Tau_6mm_PVC", tau_pvc_6mm),
     ]:
+        read_rows = tau_read
+        if "LONIUID" in tdf:
+            read_rows = with_tracer_key(tau_read.assign(tracer="FTP"), "tracer", image_field="IMAGEUID")
+            tdf = with_tracer_key(tdf.assign(tracer="FTP"), "tracer", image_field="LONIUID")
+        tr_idx = read_rows.dropna(subset=["vis_pos"]).drop_duplicates("_k").set_index("_k")
         tk = tdf.drop_duplicates("_k").set_index("_k")
         sh = tr_idx.index.intersection(tk.index)
         y_v = tr_idx.loc[sh, "vis_pos"].to_numpy(int)
@@ -366,12 +402,12 @@ def main() -> None:
         vis_rows.append(row)
 
     # Amyloid visual read (AMYREAD) vs AMY_6MM & ADSP_PHC_PET_Amyloid_Simple
-    ar_idx = amy_read.dropna(subset=["vis_pos"]).drop_duplicates("_k").set_index("_k")
-    for plbl, adf, scol, bcol in [
-        ("Amyloid_UCB_6mm_CL", amy_6mm, "CENTILOIDS", "AMYLOID_STATUS"),
-        ("Amyloid_ADSP_PHC_CL", phc_amy, "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS"),
+    ar_idx = with_tracer_key(amy_read.dropna(subset=["vis_pos"]), "tracer").drop_duplicates("_k").set_index("_k")
+    for plbl, adf, tracer_field, scol, bcol in [
+        ("Amyloid_UCB_6mm_CL", amy_6mm.loc[amy_6mm["TRACER"].isin(["FBP", "FBB"])], "TRACER", "CENTILOIDS", "AMYLOID_STATUS"),
+        ("Amyloid_ADSP_PHC_CL", phc_amy, "PHC_TRACER", "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS"),
     ]:
-        ak = adf.drop_duplicates("_k").set_index("_k")
+        ak = with_tracer_key(adf, tracer_field).drop_duplicates("_k").set_index("_k")
         sh = ar_idx.index.intersection(ak.index)
         y_v = ar_idx.loc[sh, "vis_pos"].to_numpy(int)
         sc = pd.to_numeric(ak.loc[sh, scol], errors="coerce").to_numpy(float)
@@ -381,6 +417,7 @@ def main() -> None:
         vis_rows.append({
             "modality": "Amyloid_AMYREAD_Visual", "pipeline": plbl, **yr,
             "official_binary_acc": round(float(np.mean(bn[ok] == y_v[ok]) * 100.0), 2),
+            "nav_n": int(ak.loc[sh[ok], tracer_field].eq("NAV").sum()),
         })
 
     # --- AXIS 3: 8-ROI SPATIAL TAU SUBTYPING STABILITY (NATIVE->6MM & 6MM NON-PVC->PVC) ---
@@ -389,11 +426,10 @@ def main() -> None:
         ("Tau_Native_to_6mm", tau_old, tau_6mm),
         ("Tau_6mm_NonPVC_to_6mmPVC", tau_6mm, tau_pvc_6mm),
     ]:
-        ks = df_s.sort_values(["RID", "scan_dt"]).drop_duplicates("RID")
+        ks = first_post_index_scan(df_s, anchor, final_cut)
         kt = df_t.drop_duplicates("_k")
         m_st = ks.merge(kt[["_k"] + TAU_8_COLS], on="_k", suffixes=("_src", "_tgt"))
-        m_st = m_st[m_st["RID"].isin(enrl_rids)].merge(anchor[["RID", "is_eval", "bl_dx"]], on="RID")
-        m_st = attach_scan_anchored_outcomes(m_st, dx_long, cdr_long, final_cut)
+        m_st = m_st.merge(anchor[["RID", "is_eval"]], on="RID", validate="one_to_one")
         m_st = m_st.dropna(subset=[f"{c}_src" for c in TAU_8_COLS] + [f"{c}_tgt" for c in TAU_8_COLS]).sort_values("RID")
         dev, ev = m_st[~m_st["is_eval"]], m_st[m_st["is_eval"]]
         assert len(set(dev["RID"]).intersection(set(ev["RID"]))) == 0
@@ -418,8 +454,8 @@ def main() -> None:
     # --- AXIS 4A: CLINICAL OUTCOMES OF DISCORDANT vs CONCORDANT GROUPS ---
     disc_rows = []
     # Amyloid 6mm vs ADSP-PHC first scan per enrolled subject
-    a6_first = amy_6mm[amy_6mm["RID"].isin(enrl_rids)].sort_values(["RID", "scan_dt"]).drop_duplicates("RID")
-    m_ap_first = a6_first.merge(phc_amy[["_k", "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS"]].drop_duplicates("_k"), on="_k", how="inner")
+    a6_first = first_post_index_scan(amy_cross, anchor, final_cut)
+    m_ap_first = a6_first.merge(phc_cross[["_k", "PHC_CENTILOIDS", "PHC_AMYLOID_STATUS"]].drop_duplicates("_k"), on="_k", how="inner")
     m_ap_first = attach_scan_anchored_outcomes(m_ap_first, dx_long, cdr_long, final_cut)
     m_ap_first = m_ap_first[m_ap_first["AMYLOID_STATUS"].isin([0, 1]) & m_ap_first["PHC_AMYLOID_STATUS"].isin([0, 1])].copy()
     m_ap_first["grp"] = np.where(
@@ -440,8 +476,9 @@ def main() -> None:
         })
 
     # Tau Native vs 6mm discordant (@1.25 cutoff)
-    t_first = tau_old[tau_old["RID"].isin(enrl_rids)].sort_values(["RID", "scan_dt"]).drop_duplicates("RID")
+    t_first = first_post_index_scan(tau_old, anchor, final_cut)
     m_t_first = t_first[["RID", "scan_dt", "_k", "meta_suvr"]].merge(tau_6mm[["_k", "meta_suvr"]].drop_duplicates("_k"), on="_k", suffixes=("_old", "_6mm"))
+    m_t_first = m_t_first.dropna(subset=["meta_suvr_old", "meta_suvr_6mm"])
     m_t_first = attach_scan_anchored_outcomes(m_t_first, dx_long, cdr_long, final_cut)
     to_p, tn_p = (m_t_first["meta_suvr_old"] >= 1.25).astype(int), (m_t_first["meta_suvr_6mm"] >= 1.25).astype(int)
     m_t_first["grp"] = np.where((to_p == 0) & (tn_p == 0), "Concordant_T-", np.where((to_p == 1) & (tn_p == 1), "Concordant_T+", np.where((to_p == 0) & (tn_p == 1), "Discordant_Old-_6mm+", "Discordant_Old+_6mm-")))
@@ -460,36 +497,32 @@ def main() -> None:
     # --- AXIS 4B: DOWNSTREAM 36m PREDICTION & COX SURVIVAL PIPELINE TRANSFER ---
     pred_rows = []
     # Pair 1: Amyloid FBP Native SUVR -> 6mm SUVR
-    fbp_first = fbp_old[fbp_old["RID"].isin(enrl_rids)].sort_values(["RID", "scan_dt"]).drop_duplicates("RID")
+    fbp_first = first_post_index_scan(fbp_old, anchor, final_cut)
     p_amy = fbp_first[["RID", "scan_dt", "_k", "SUMMARYSUVR_WHOLECEREBNORM"]].merge(
         amy_6mm[amy_6mm["TRACER"] == "FBP"][["_k", "SUMMARY_SUVR", "CENTILOIDS"]].drop_duplicates("_k"), on="_k"
-    ).merge(anchor[["RID", "is_eval"] + CLIN_5], on="RID")
-    p_amy = attach_scan_anchored_outcomes(p_amy, dx_long, cdr_long, final_cut).rename(
+    ).rename(
         columns={"SUMMARYSUVR_WHOLECEREBNORM": "pet_src", "SUMMARY_SUVR": "pet_tgt"}
     )
 
     # Pair 2: Amyloid 6mm CL -> ADSP-PHC CL
-    p_cl = a6_first[["RID", "scan_dt", "_k", "CENTILOIDS"]].merge(
-        phc_amy[["_k", "PHC_CENTILOIDS"]].drop_duplicates("_k"), on="_k"
-    ).merge(anchor[["RID", "is_eval"] + CLIN_5], on="RID")
-    p_cl = attach_scan_anchored_outcomes(p_cl, dx_long, cdr_long, final_cut).rename(
+    p_cl = a6_first[["RID", "scan_dt", "_k", "TRACER", "CENTILOIDS"]].merge(
+        phc_cross[["_k", "PHC_CENTILOIDS"]].drop_duplicates("_k"), on="_k"
+    ).rename(
         columns={"CENTILOIDS": "pet_src", "PHC_CENTILOIDS": "pet_tgt"}
     )
 
     # Pair 3: Tau Native -> 6mm
     p_tau = t_first[["RID", "scan_dt", "_k", "meta_suvr"]].merge(
         tau_6mm[["_k", "meta_suvr"]].drop_duplicates("_k"), on="_k", suffixes=("_src", "_tgt")
-    ).merge(anchor[["RID", "is_eval"] + CLIN_5], on="RID")
-    p_tau = attach_scan_anchored_outcomes(p_tau, dx_long, cdr_long, final_cut).rename(
+    ).rename(
         columns={"meta_suvr_src": "pet_src", "meta_suvr_tgt": "pet_tgt"}
     )
 
     # Pair 4: Tau 6mm Non-PVC -> 6mm PVC
-    t6_first = tau_6mm[tau_6mm["RID"].isin(enrl_rids)].sort_values(["RID", "scan_dt"]).drop_duplicates("RID")
+    t6_first = first_post_index_scan(tau_6mm, anchor, final_cut)
     p_pvc = t6_first[["RID", "scan_dt", "_k", "meta_suvr"]].merge(
         tau_pvc_6mm[["_k", "meta_suvr"]].drop_duplicates("_k"), on="_k", suffixes=("_src", "_tgt")
-    ).merge(anchor[["RID", "is_eval"] + CLIN_5], on="RID")
-    p_pvc = attach_scan_anchored_outcomes(p_pvc, dx_long, cdr_long, final_cut).rename(
+    ).rename(
         columns={"meta_suvr_src": "pet_src", "meta_suvr_tgt": "pet_tgt"}
     )
 
@@ -499,6 +532,8 @@ def main() -> None:
         ("Tau_Native_to_6mm", p_tau),
         ("Tau_6mm_NonPVC_to_PVC", p_pvc),
     ]:
+        pdf = attach_scan_anchored_outcomes(pdf, dx_long, cdr_long, final_cut)
+        pdf = attach_scan_predictors(pdf, anchor, scores)
         for pnl_name, extra in [("PET_only", []), ("Clin_plus_PET", CLIN_5)]:
             sc = extra + ["pet_src"]
             tc = extra + ["pet_tgt"]
@@ -521,9 +556,13 @@ def main() -> None:
                 pred_rows.append({
                     "pair": pname, "panel": pnl_name, "strategy": strat,
                     "dev_n_36m": int(len(dev36)), "eval_n_36m": int(len(ev36)),
+                    "dev_events_36m": int(dev36["mci_conv_36m"].sum()), "eval_events_36m": int(ev36["mci_conv_36m"].sum()),
                     "brier_36m": r36["brier"], "auroc_36m": r36["auroc"],
                     "oe_36m": r36["oe_ratio"], "bias_36m_pct": r36["bias_pct"],
                     "dev_n_surv": int(len(devs)), "eval_n_surv": int(len(evs)),
+                    "dev_nav_surv": int(devs["TRACER"].eq("NAV").sum()) if "TRACER" in devs else 0,
+                    "eval_nav_surv": int(evs["TRACER"].eq("NAV").sum()) if "TRACER" in evs else 0,
+                    "dev_events_surv": int(devs["surv_event"].sum()), "eval_events_surv": int(evs["surv_event"].sum()),
                     "cox_c_index": rcox["c_index"], "cox_oe_36m": rcox["oe_36m"], "cox_bias_36m_pct": rcox["bias_36m_pct"],
                 })
 
@@ -536,7 +575,17 @@ def main() -> None:
     pd.DataFrame(disc_rows).to_csv(os.path.join(sub_dir, "discordant_group_clinical_outcomes.csv"), index=False)
     pd.DataFrame(pred_rows).to_csv(os.path.join(sub_dir, "prediction_survival_pet_transfer.csv"), index=False)
 
-    meta = {"mode": mode, "elapsed_seconds": round(time.time() - t0, 2), "n_enrolled_anchor": int(len(anchor))}
+    official_flags = (
+        k_a6.loc[sh_cl, "AMYLOID_STATUS"].isin([0, 1]).to_numpy()
+        & k_pa.loc[sh_cl, "PHC_AMYLOID_STATUS"].isin([0, 1]).to_numpy()
+    )
+    meta = {
+        "mode": mode, "elapsed_seconds": round(time.time() - t0, 2), "n_enrolled_anchor": int(len(anchor)),
+        "paired_amyloid_tracers": {
+            "continuous": k_a6.loc[sh_cl[ok_cl], "TRACER"].value_counts().to_dict(),
+            "official_flags": k_a6.loc[sh_cl[ok_cl & official_flags], "TRACER"].value_counts().to_dict(),
+        },
+    }
     with open(os.path.join(sub_dir, "run_metadata.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
     print(f"=== PET Drift Pipeline ({mode}) FINISHED in {time.time() - t0:.1f}s -> {sub_dir} ===", flush=True)

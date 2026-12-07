@@ -6,15 +6,17 @@ import os
 import numpy as np
 import pandas as pd
 
+from display_precision import format_decimal
+
 
 def _fmt(v, dec=3):
     if pd.isna(v) or not np.isfinite(v):
         return "--"
     if abs(v) < 0.5 * (10.0 ** (-dec)):
-        return f"{0.0:.{dec}f}"
+        return f"{format_decimal(0.0, dec)}"
     if v < 0:
-        return f"$-${abs(v):.{dec}f}"
-    return f"{v:.{dec}f}"
+        return f"$-${format_decimal(abs(v), dec)}"
+    return f"{format_decimal(v, dec)}"
 
 
 def make_tables(res_dir: str, tab_dir: str) -> None:
@@ -38,36 +40,34 @@ def make_tables(res_dir: str, tab_dir: str) -> None:
         ("FDG_NegativeControl_Native_to_8mm", "Q25 hypometab.", "FDG Control Nat.$\\to$8mm"),
     ]
     lines = [
-        r"\begin{table}[!htbp]",
-        r"\centering",
-        r"\caption{Cross-pipeline Amyloid, Tau, PVC and FDG (negative control) quantitative agreement and binary status reclassification across ADNI molecular PET scans.}",
-        r"\label{tab:lc08_flips}",
-        r"\ManuscriptTableSize{7.2}{9.0}",
-        r"\setlength{\tabcolsep}{1.6pt}",
-        r"\begin{tabular}{@{}llrrrrrrrr@{}}",
-        r"\toprule",
-        r"Pipeline Comparison & Cutoff & Scans & $\Delta$ Mean & $r$ & ICC(A,1) & Flip \% & $+\!\to\!-$ & $-\!\to\!+$ & Gray Zone$^{\text{a}}$ \\",
-        r"\midrule",
+        '\\begin{table}[!htbp]',
+        '\\centering',
+        '\\caption{\\textbf{Agreement and status reclassification across PET processing pipelines}}',
+        '\\label{tab:lc08_flips}',
+        '\\ManuscriptTableSize{7.2}{9.0}',
+        '\\setlength{\\tabcolsep}{1.6pt}',
+        '\\begin{tabular}{@{}llrrrrrrrr@{}}',
+        '\\toprule',
+        '\\ManuscriptHeader{Pipeline Comparison} & \\ManuscriptHeader{Cutoff} & \\ManuscriptHeader{Scans} & \\ManuscriptHeader{$\\Delta$ Mean} & \\ManuscriptHeader{$r$} & \\ManuscriptHeader{ICC(A,1)} & \\ManuscriptHeader{Flip \\%} & \\ManuscriptHeader{$+\\!\\to\\!-$} & \\ManuscriptHeader{$-\\!\\to\\!+$} & \\ManuscriptHeader{Gray Zone$^{\\text{a}}$} \\\\',
+        '\\midrule',
     ]
     for i, (comp, th, lbl) in enumerate(picks):
         if i in (3, 9):
             lines.append(r"\midrule")
         r = fl[(fl["comparison"] == comp) & (fl["threshold"] == th)].iloc[0]
-        gz = f"{r['gray_zone_flip_pct']:.1f}\\%" if pd.notna(r["gray_zone_flip_pct"]) else "--"
+        gz = f"{format_decimal(r['gray_zone_flip_pct'], 1)}\\%" if pd.notna(r["gray_zone_flip_pct"]) else "--"
         th_tex = th.replace(">=", r"$\ge$")
         lines.append(
             f"{lbl} & {th_tex} & {int(r['n_scans']):,} & {_fmt(r['mean_diff'], 4)} & "
-            f"{_fmt(r['pearson_r'], 4)} & {_fmt(r['icc_a1'], 4)} & {r['flip_pct']:.2f}\\% & "
+            f"{_fmt(r['pearson_r'], 4)} & {_fmt(r['icc_a1'], 4)} & {format_decimal(r['flip_pct'], 2)}\\% & "
             f"{int(r['pos_to_neg'])} & {int(r['neg_to_pos'])} & {gz} \\\\"
         )
     lines += [
-        r"\bottomrule",
-        r"\end{tabular}",
-        r"\vspace{2pt}",
-        r"\begin{minipage}{\linewidth}\footnotesize",
-        r"\textit{Notes.} $^{\text{a}}$Amyloid A+ reclassification restricted to the 15--35 Centiloid clinical-trial gray zone.",
-        r"\end{minipage}",
-        r"\end{table}",
+        '\\bottomrule',
+        '\\end{tabular}',
+        '\\par\\vspace{2pt}\\begin{minipage}{\\linewidth}\\ManuscriptNoteStyle\\noindent \\textbf{Note:} Paired amyloid and tau scans compare the indicated processing pipelines. Fluorodeoxyglucose serves as a negative control. $r$ is Pearson correlation. The two direction columns count positive-to-negative and negative-to-positive reclassifications. $^{\\text{a}}$The gray-zone amyloid analysis uses 15--35 Centiloids.',
+        '\\par\\noindent\\textbf{Abbreviations:} PET, positron emission tomography. ICC(A,1), single-measure intraclass correlation coefficient for absolute agreement. FBP, florbetapir. FBB, florbetaben. FDG, fluorodeoxyglucose. PVC, partial-volume correction. Nat., native resolution. PHC, Alzheimer\'s Disease Sequencing Project Phenotype Harmonization Consortium (ADSP-PHC). SUVR, standardized uptake value ratio. A+, amyloid positive. Q25, lowest quartile.\\par\\end{minipage}',
+        '\\end{table}',
     ]
     with open(os.path.join(tab_dir, "table1_pet_flips.tex"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -82,34 +82,32 @@ def make_tables(res_dir: str, tab_dir: str) -> None:
         "Amyloid_ADSP_PHC_CL": "Amyloid ADSP-PHC (CL)",
     }
     lines2 = [
-        r"\begin{table}[!htbp]",
-        r"\centering",
-        r"\caption{Independent clinical visual-read gold-standard ROC discrimination, pipeline-specific Youden optimal cutoffs and fixed-cutoff accuracy loss (Gothenburg Tau visual reads; \texttt{AMYREAD} Amyloid reads).}",
-        r"\label{tab:lc08_visual}",
-        r"\ManuscriptTableSize{7.6}{9.4}",
-        r"\setlength{\tabcolsep}{2.5pt}",
-        r"\begin{tabular}{@{}lrrrrrrrr@{}}",
-        r"\toprule",
-        r"PET Pipeline & $n$ & AUROC & Opt.\ Thr & Sens.\ & Spec.\ & Opt.\ Acc & Acc@1.20 & Acc@1.30 \\",
-        r"\midrule",
+        '\\begin{table}[!htbp]',
+        '\\centering',
+        '\\caption{\\textbf{Amyloid and tau PET classification against clinical visual reads}}',
+        '\\label{tab:lc08_visual}',
+        '\\ManuscriptTableSize{7.6}{9.4}',
+        '\\setlength{\\tabcolsep}{2.5pt}',
+        '\\begin{tabular}{@{}lrrrrrrrr@{}}',
+        '\\toprule',
+        '\\ManuscriptHeader{PET Pipeline} & \\ManuscriptHeader{$n$} & \\ManuscriptHeader{AUROC} & \\ManuscriptHeader{Opt.\\ Thr} & \\ManuscriptHeader{Sens.} & \\ManuscriptHeader{Spec.} & \\ManuscriptHeader{Opt.\\ Acc} & \\ManuscriptHeader{\\shortstack[r]{Tau acc.\\\\at 1.20}} & \\ManuscriptHeader{\\shortstack[r]{Tau acc.\\\\at 1.30}} \\\\',
+        '\\midrule',
     ]
     for i, (_, r) in enumerate(vis.iterrows()):
         if i == 4:
             lines2.append(r"\midrule")
-        a120 = f"{r['acc_at_1.20']:.1f}\\%" if pd.notna(r.get("acc_at_1.20")) else "--"
-        a130 = f"{r['acc_at_1.30']:.1f}\\%" if pd.notna(r.get("acc_at_1.30")) else f"{r['official_binary_acc']:.1f}\\%$^*$"
+        a120 = f"{format_decimal(r['acc_at_1.20'], 1)}\\%" if pd.notna(r.get("acc_at_1.20")) else "--"
+        a130 = f"{format_decimal(r['acc_at_1.30'], 1)}\\%" if pd.notna(r.get("acc_at_1.30")) else "--"
         lines2.append(
             f"{pmap[r['pipeline']]} & {int(r['n'])} & {_fmt(r['auroc'], 4)} & {_fmt(r['opt_thresh'], 3)} & "
-            f"{r['opt_sens']:.1f}\\% & {r['opt_spec']:.1f}\\% & {r['opt_acc']:.1f}\\% & {a120} & {a130} \\\\"
+            f"{format_decimal(r['opt_sens'], 2)}\\% & {format_decimal(r['opt_spec'], 2)}\\% & {format_decimal(r['opt_acc'], 1)}\\% & {a120} & {a130} \\\\"
         )
     lines2 += [
-        r"\bottomrule",
-        r"\end{tabular}",
-        r"\vspace{2pt}",
-        r"\begin{minipage}{\linewidth}\footnotesize",
-        r"\textit{Notes.} $^*$Official binary A+ status agreement with \texttt{AMYREAD} visual reads (90.5\% UCB 6mm vs.\ 89.1\% ADSP-PHC).",
-        r"\end{minipage}",
-        r"\end{table}",
+        '\\bottomrule',
+        '\\end{tabular}',
+        "\\par\\vspace{2pt}\\begin{minipage}{\\linewidth}\\ManuscriptNoteStyle\\noindent \\textbf{Note:} Gothenburg flortaucipir reads were the tau reference and AMYREAD was the amyloid reference. Optimal thresholds maximize Youden's index. The fixed thresholds of 1.20 and 1.30 apply to tau only. The UC Berkeley amyloid sample comprised FBP and FBB scans. The ADSP-PHC sample also included NAV4694 scans.",
+        "\\par\\noindent\\textbf{Abbreviations:} PET, positron emission tomography. AUROC, area under the receiver operating characteristic curve. CL, Centiloids. UCB, University of California, Berkeley. ADSP-PHC, Alzheimer\'s Disease Sequencing Project Phenotype Harmonization Consortium. PVC, partial-volume correction. FBP, florbetapir. FBB, florbetaben.\\par\\end{minipage}",
+        '\\end{table}',
     ]
     with open(os.path.join(tab_dir, "table2_visual_gold_standard.tex"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines2) + "\n")
@@ -126,16 +124,18 @@ def make_tables(res_dir: str, tab_dir: str) -> None:
         "Concordant_T+": "Concordant T$+$/T$+$",
     }
     lines3 = [
-        r"\begin{table}[!htbp]",
-        r"\centering",
-        r"\caption{Longitudinal 36-month dementia conversion and 24-month $\Delta$CDR-SB progression among pipeline-concordant versus pipeline-discordant ADNI participants.}",
-        r"\label{tab:lc08_discordant}",
-        r"\ManuscriptTableSize{7.4}{9.2}",
-        r"\setlength{\tabcolsep}{1.8pt}",
-        r"\begin{tabular}{@{}llrrrrrr@{}}",
-        r"\toprule",
-        r"Comparison & Status Group & $N$ & Mean 6mm & $N_{36\text{m}}$ & 36m Dem & MCI 36m & 24m $\Delta$CDR-SB \\",
-        r"\midrule",
+        '\\begin{table}[!htbp]',
+        '\\centering',
+        '\\caption{\\textbf{Clinical outcomes by PET classification agreement}}',
+        '\\label{tab:lc08_discordant}',
+        '\\ManuscriptTableSize{7.4}{9.2}',
+        '\\setlength{\\tabcolsep}{1.45pt}',
+        '\\begin{tabular}{@{}llrr@{\\hspace{6pt}}rr@{\\hspace{7pt}}rr@{\\hspace{7pt}}r@{}}',
+        '\\toprule',
+        '\\ManuscriptHeader{Comparison} & \\ManuscriptHeader{PET status} & \\multicolumn{1}{c}{\\ManuscriptHeader{Total}} & \\multicolumn{1}{c}{\\ManuscriptHeader{6 mm}} & \\multicolumn{2}{c}{\\ManuscriptHeader{No dementia at scan}} & \\multicolumn{2}{c}{\\ManuscriptHeader{MCI at scan}} & \\multicolumn{1}{c}{\\ManuscriptHeader{24 months}} \\\\',
+        '\\cmidrule(lr){5-6}\\cmidrule(lr){7-8}',
+        ' &  & \\ManuscriptHeader{$n$} & \\ManuscriptHeader{Mean} & \\ManuscriptHeader{$n$} & \\ManuscriptHeader{\\shortstack[r]{Dementia\\\\(\\%)}} & \\ManuscriptHeader{$n$} & \\ManuscriptHeader{\\shortstack[r]{Dementia\\\\(\\%)}} & \\ManuscriptHeader{\\shortstack[r]{$\\Delta$CDR-SB\\\\Mean ($n$)}} \\\\',
+        '\\midrule',
     ]
     order_d = [
         ("Amyloid_6mm_vs_ADSP_PHC", "Concordant_A-"),
@@ -152,43 +152,71 @@ def make_tables(res_dir: str, tab_dir: str) -> None:
             lines3.append(r"\midrule")
         r = dc[(dc["comparison"] == comp) & (dc["group"] == grp)].iloc[0]
         c_lbl = "Amyloid 6mm/PHC" if i == 0 else ("Tau Nat./6mm (1.25)" if i == 4 else "")
-        mr = f"{r['mci_36m_conv_rate_pct']:.1f}\\%" if pd.notna(r["mci_36m_conv_rate_pct"]) else "--"
+        nd_n = int(r["nd_36m_dem_n"])
+        mci_n = int(r["mci_36m_conv_n"])
+        nd_pct = f"{format_decimal(r['nd_36m_dem_rate_pct'], 2)}" + r"\%" if nd_n >= 5 else "--"
+        mci_pct = f"{format_decimal(r['mci_36m_conv_rate_pct'], 1)}" + r"\%" if mci_n >= 5 else "--"
         lines3.append(
             f"{c_lbl} & {gmap[grp]} & {int(r['n_total']):,} & {_fmt(r['mean_cl_6mm'], 2)} & "
-            f"{int(r['nd_36m_dem_n']):,} & {r['nd_36m_dem_rate_pct']:.2f}\\% & {mr} & {_fmt(r['mean_dcdrsb_24m'], 3)} \\\\"
+            f"{nd_n:,} & {nd_pct} & {mci_n:,} & {mci_pct} & {_fmt(r['mean_dcdrsb_24m'], 3)} ({int(r['dcdrsb_24m_n'])}) " + r"\\"
         )
-    lines3 += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
+    lines3 += [
+        '\\bottomrule',
+        '\\end{tabular}',
+        '',
+        "\\par\\vspace{2pt}\\begin{minipage}{\\linewidth}\\ManuscriptNoteStyle\\noindent \\textbf{Note:} Groups are defined by paired amyloid or tau classifications. The 6-mm mean is in Centiloids for amyloid and uptake-value ratios for tau. The dementia columns show each group's evaluable count and 36-month dementia proportion among participants without dementia at scanning and in the subset with MCI at scanning. We report a dementia percentage when at least five participants had an evaluable outcome. The final column gives mean CDR-SB change and its own evaluable count, across all scan-day diagnoses.",
+        "\\par\\noindent\\textbf{Abbreviations:} PET, positron emission tomography. MCI, mild cognitive impairment. CDR-SB, Clinical Dementia Rating Sum of Boxes. PHC, Alzheimer\'s Disease Sequencing Project Phenotype Harmonization Consortium. Nat., native resolution.\\par\\end{minipage}",
+        '\\end{table}',
+    ]
     with open(os.path.join(tab_dir, "table3_discordant_outcomes.tex"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines3) + "\n")
 
-    # Table S1: Downstream Prediction & Cox Survival Transfer Summary (Clin+PET)
+    # Table S1: 36-month logistic and Cox model transfer.
     lines_s1 = [
-        r"\begin{table}[!htbp]",
-        r"\centering",
-        r"\caption{Downstream 36-month MCI-to-dementia logistic prediction and Cox survival calibration across molecular PET pipeline upgrades (Clinical+PET).}",
-        r"\label{tab:lc08_s1_prediction}",
-        r"\ManuscriptTableSize{7.6}{9.4}",
-        r"\setlength{\tabcolsep}{2.5pt}",
-        r"\begin{tabular}{@{}llrrrrrrr@{}}",
-        r"\toprule",
-        r"Upgrade Pair & Strategy & $N_{\text{ev}}$ & BS36 & AUROC & Log.\ E/O & Cox $C$ & Cox E/O & Cox Bias \\",
-        r"\midrule",
+        '\\begin{table}[!htbp]',
+        '\\centering',
+        '\\caption{\\textbf{Dementia prediction and survival calibration after PET pipeline upgrades}}',
+        '\\label{tab:lc08_s1_prediction}',
+        '\\ManuscriptTableSize{7.6}{9.4}',
+        '\\setlength{\\tabcolsep}{2.1pt}',
+        '\\begin{tabular}{@{}llrrrrrrrrr@{}}',
+        '\\toprule',
+        '\\ManuscriptHeader{Upgrade pair} & \\ManuscriptHeader{Strategy} & \\multicolumn{2}{c}{\\ManuscriptHeader{Evaluation $n$/events}} & \\multicolumn{3}{c}{\\ManuscriptHeader{Logistic}} & \\multicolumn{4}{c}{\\ManuscriptHeader{Cox}} \\\\',
+        '\\cmidrule(lr){3-4}\\cmidrule(lr){5-7}\\cmidrule(lr){8-11}',
+        ' & & \\ManuscriptHeader{Log.} & \\ManuscriptHeader{Cox} & \\ManuscriptHeader{Brier} & \\ManuscriptHeader{AUROC} & \\ManuscriptHeader{E/O} & \\ManuscriptHeader{$C$} & \\ManuscriptHeader{E/O} & \\ManuscriptHeader{Bias} & \\ManuscriptHeader{PET E/O} \\\\',
+        '\\midrule',
     ]
-    cp = pr[pr["panel"] == "Clin_plus_PET"]
+    cp = pr[pr["panel"] == "Clin_plus_PET"].set_index(["pair", "strategy"])
+    pet = pr[pr["panel"] == "PET_only"].set_index(["pair", "strategy"])
     pm_p = {"Amyloid_FBP_Native_to_6mm": "FBP Nat.$\\to$6mm", "Amyloid_6mm_to_ADSP_PHC_CL": "6mm$\\to$ADSP-PHC", "Tau_Native_to_6mm": "Tau Nat.$\\to$6mm", "Tau_6mm_NonPVC_to_PVC": "Tau 6mm NoPVC$\\to$PVC"}
     sm_p = {"1_source_on_source": "Source baseline", "2_naive_direct_src_on_tgt": "Naive direct", "3_target_restd_rescue": "Target Z-restd", "4_refitted_tgt_on_tgt": "Refitted target"}
     for pi, pk in enumerate(pm_p.keys()):
         if pi > 0:
             lines_s1.append(r"\midrule")
         for si, st in enumerate(sm_p.keys()):
-            r = cp[(cp["pair"] == pk) & (cp["strategy"] == st)].iloc[0]
+            r = cp.loc[(pk, st), :]
+            pet_oe = pet.loc[(pk, st), "cox_oe_36m"]
+            log_eval = str(int(r["eval_n_36m"]))
+            cox_eval = str(int(r["eval_n_surv"]))
+            if pd.notna(r.get("eval_events_36m")):
+                log_eval += f"/{int(r['eval_events_36m'])}"
+            if pd.notna(r.get("eval_events_surv")):
+                cox_eval += f"/{int(r['eval_events_surv'])}"
             p_s = pm_p[pk] if si == 0 else ""
             lines_s1.append(
-                f"{p_s} & {sm_p[st]} & {int(r['eval_n_36m'])} & {_fmt(r['brier_36m'], 4)} & "
-                f"{_fmt(r['auroc_36m'], 4)} & {_fmt(r['oe_36m'], 3)} & {_fmt(r['cox_c_index'], 4)} & "
-                f"{_fmt(r['cox_oe_36m'], 3)} & {_fmt(r['cox_bias_36m_pct'], 2)}\\% \\\\"
+                f"{p_s} & {sm_p[st]} & {log_eval} & {cox_eval} & "
+                f"{_fmt(r['brier_36m'], 4)} & {_fmt(r['auroc_36m'], 4)} & {_fmt(r['oe_36m'], 3)} & "
+                f"{_fmt(r['cox_c_index'], 4)} & {_fmt(r['cox_oe_36m'], 3)} & "
+                f"{_fmt(r['cox_bias_36m_pct'], 2)}" + r"\%" + f" & {_fmt(pet_oe, 3)} " + r"\\"
             )
-    lines_s1 += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
+    lines_s1 += [
+        '\\bottomrule',
+        '\\end{tabular}',
+        '',
+        '\\par\\vspace{2pt}\\begin{minipage}{\\linewidth}\\ManuscriptNoteStyle\\noindent \\textbf{Note:} Clinical and PET predictors are used for all metrics except PET E/O, which gives the Cox E/O for PET-only models. The logistic evaluation required a known 36-month outcome. The Cox count includes all observed events over follow-up. Cox bias is in percentage points.',
+        '\\par\\noindent\\textbf{Abbreviations:} PET, positron emission tomography. AUROC, area under the receiver operating characteristic curve. E/O, expected-to-observed ratio. FBP, florbetapir. PVC, partial-volume correction. ADSP-PHC, Alzheimer\'s Disease Sequencing Project Phenotype Harmonization Consortium. Nat., native resolution. Log., logistic model. C, Harrell\'s concordance index.\\par\\end{minipage}',
+        '\\end{table}',
+    ]
     with open(os.path.join(tab_dir, "tableS1_prediction_survival.tex"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines_s1) + "\n")
 

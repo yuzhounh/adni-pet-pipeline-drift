@@ -4,7 +4,7 @@ Standalone pure-Python pipeline for **Molecular PET 6mm reprocessing, partial-vo
 
 ## Overview
 
-This repository audits paired ADNI molecular PET scans across native-resolution pipelines, 6mm isotropic smoothing, partial-volume correction (PVC), and ADSP-PHC Centiloid harmonization, benchmarked against two blind clinical visual-read gold standards (`GOTHENBURG_VISUAL_READS_AV1451` and `AMYREAD`) plus an FDG PET negative control:
+This repository audits paired ADNI molecular PET scans across native-resolution pipelines, 6mm isotropic smoothing, partial-volume correction (PVC), and ADSP-PHC Centiloid harmonization, with flortaucipir retained for tau, benchmarked against two blind clinical visual-read gold standards (`GOTHENBURG_VISUAL_READS_AV1451` and `AMYREAD`) plus an FDG PET negative control:
 
 1. **Binary A+/T+ and joint AT reclassification**: Global and 15--35 Centiloid clinical-trial gray-zone flips across FBP, FBB, ADSP-PHC, AV1451, and PVC boundaries.
 2. **Visual-read ROC calibration**: Pipeline-specific Youden-optimal SUVR and Centiloid cutoffs quantifying legacy-cutoff accuracy penalties.
