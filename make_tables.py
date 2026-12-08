@@ -98,8 +98,9 @@ def make_tables(res_dir: str, tab_dir: str) -> None:
             lines2.append(r"\midrule")
         a120 = f"{format_decimal(r['acc_at_1.20'], 1)}\\%" if pd.notna(r.get("acc_at_1.20")) else "--"
         a130 = f"{format_decimal(r['acc_at_1.30'], 1)}\\%" if pd.notna(r.get("acc_at_1.30")) else "--"
+        thr_dec = 1 if str(r["pipeline"]).startswith("Amyloid_") else 3
         lines2.append(
-            f"{pmap[r['pipeline']]} & {int(r['n'])} & {_fmt(r['auroc'], 4)} & {_fmt(r['opt_thresh'], 3)} & "
+            f"{pmap[r['pipeline']]} & {int(r['n'])} & {_fmt(r['auroc'], 4)} & {_fmt(r['opt_thresh'], thr_dec)} & "
             f"{format_decimal(r['opt_sens'], 2)}\\% & {format_decimal(r['opt_spec'], 2)}\\% & {format_decimal(r['opt_acc'], 1)}\\% & {a120} & {a130} \\\\"
         )
     lines2 += [
